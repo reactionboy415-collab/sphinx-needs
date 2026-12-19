@@ -127,6 +127,8 @@ class AttachResult:
     """The references naming an id no need has."""
     ignored_projects: set[str] = field(default_factory=set)
     """The projects of records this build does not attach references for."""
+    not_lists: set[tuple[str, str]] = field(default_factory=set)
+    """The (need type, field name) pairs that are not a list of strings."""
 
 
 def attach_need_id_refs(
@@ -136,6 +138,7 @@ def attach_need_id_refs(
     fields: Mapping[str, Mapping[str, str]],
     roots: Mapping[str, str] | None = None,
     derived: Collection[str] = (),
+    schema: Any = None,
 ) -> AttachResult:
     """Give each referenced need the URLs of its references.
 
@@ -157,10 +160,21 @@ def attach_need_id_refs(
     and markers naming the same field share one list. The need is not marked as
     modified, and an unreferenced need is left alone. Nothing is written into a field in
     ``derived`` (the fields the schema derives: a user's declaration of the field with a
-    ``derive`` rule), which a need refuses to have set: the need keeps what its rule
-    computes, and a reference to an unknown id is still reported.
+    ``derive`` rule), which a need refuses to have set, or into a field that is not a
+    list of strings on the need's type (as declared in the ``schema``): the need keeps
+    what it has, and the mismatch is reported in ``not_lists``. A reference to an
+    unknown id is still reported.
     """
     roots = roots or {}
+
+    def holds_urls(field_name: str, need_type: str) -> bool:
+        if schema is None:
+            return True
+        field_schema = schema.for_type(need_type).get(field_name)
+        if field_schema is None:
+            return True
+        return field_schema.get("type") == "array"
+
     unique: dict[tuple[str, str, str, int, str], tuple[NeedIdRef, str]] = {}
     ignored_projects: set[str] = set()
     for ref in sorted(refs, key=lambda ref: ref.project):
@@ -192,6 +206,9 @@ def attach_need_id_refs(
             continue
         if field_name in derived:
             continue
+        if not holds_urls(field_name, need["type"]):
+            result.not_lists.add((need["type"], field_name))
+            continue
         value = ref.remote_url or _local_value(ref.local_url, need.get("docname"))
         if value is None:
             continue
@@ -214,9 +231,10 @@ def attach_and_report(
     codelinks_config = CodeLinksConfig.from_sphinx(app.config)
     fields = need_id_refs_fields(codelinks_config)
     roots = project_roots(app.confdir, codelinks_config)
-    derived = SphinxNeedsData(app.env).get_schema().derived_names
+    schema = SphinxNeedsData(app.env).get_schema()
+    derived = schema.derived_names
     result = attach_need_id_refs(
-        refs, needs, fields=fields, roots=roots, derived=derived
+        refs, needs, fields=fields, roots=roots, derived=derived, schema=schema
     )
 
     # one warning per located id, even when two fields cover one file
@@ -230,6 +248,13 @@ def attach_and_report(
             type="codelinks",
             subtype="need_id_ref",
             location=f"{ref.path}:{ref.lineno}",
+        )
+    for need_type, field_name in sorted(result.not_lists):
+        logger.warning(
+            f"@need-ids references were not written into field {field_name!r} "
+            f"of the needs of type {need_type!r}: it is not a list of strings there",
+            type="codelinks",
+            subtype="config",
         )
     for project in sorted(result.ignored_projects):
         logger.warning(
